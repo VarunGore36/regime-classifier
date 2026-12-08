@@ -15,6 +15,9 @@ Outputs equity curve PNG + trades CSV + metrics JSON.
 import csv, json, math, os, sys
 from datetime import datetime, timezone
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from options_levels import options_levels, price_on_options_level
+
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -41,6 +44,9 @@ REWARD_RISK = 2.0      # target = 2 x stop
 ATR_LEN = 14
 ENTRY_EXTENSION_MIN = 1.2   # stronger extension requirement
 MAX_ENTRIES_PER_DAY = 1
+# Options alignment filter
+OPTIONS_TOLERANCE = 0.003   # 0.3% of strike
+IV_LOOKBACK = 20            # realized-vol proxy for IV
 
 
 def load_csv(path):
@@ -83,6 +89,7 @@ def main():
     lp = np.log(c)
     r = np.diff(lp, prepend=lp[0])
     sigma = np.array([np.std(r[max(0,i-N+1):i+1]) for i in range(nbar)])
+    iv = sigma * math.sqrt(252)   # realized-vol proxy for implied vol
     s4 = np.array([np.std(lp[max(0,i-N+1):i+1] - np.roll(lp,4)[max(0,i-N+1):i+1]) for i in range(nbar)])
     hurst = np.where((sigma > 0) & (s4 > 0),
                      np.clip(np.log(s4/sigma)/np.log(4.0), 0, 1), 0.5)
@@ -341,6 +348,10 @@ def main():
             calibrate(f, i, hi_s, lo_s, poc[i], vah[i], val[i])
 
         # Update & check entries on active levels
+        # Options alignment for current spot (gamma clusters + delta flip)
+        cur_iv = iv[i] if not np.isnan(iv[i]) else 0.20
+        cur_levels = options_levels(ci, cur_iv)
+
         for z in levels:
             if z["dead"] or z["entry_bar"] is not None:
                 continue
@@ -357,9 +368,10 @@ def main():
             rejected = side*(ci - z["price"]) < 0
             regime_ok = f["regime"] == 0  # mean-reverting only
             ext_ok = extension_ratio(z["price"], z["upper"], f) >= ENTRY_EXTENSION_MIN
+            options_ok = price_on_options_level(z["price"], cur_levels, OPTIONS_TOLERANCE)
             today_entry = any(t_["entry_bar"] == i for t_ in trials)
             if (approach and touched and rejected and z["score"] >= QUALIFY and
-                regime_ok and ext_ok and not today_entry):
+                regime_ok and ext_ok and options_ok and not today_entry):
                 z["entry_bar"] = i
                 z["entry_price"] = ci
                 step = max(0.01, 1.5*atr[i]) if not np.isnan(atr[i]) else max(0.01, OUTCOME_STEP_FRAC*day_scale[i])
