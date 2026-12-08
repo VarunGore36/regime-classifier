@@ -1,0 +1,389 @@
+//@version=6
+indicator("Session close heatmap · Adaptive reversals", shorttitle="Adaptive heat", overlay=true, max_boxes_count=400, max_lines_count=100, max_labels_count=200, max_bars_back=256)
+
+// Rolling 30 trading-date labels (calendar days), five subsequent sessions of eligibility.
+const int limit=3
+const int n=32
+float qualify=input.float(0.54,"Qualifying strength",options=[0.52,0.54,0.56],tooltip="0.54 is the locked research setting. The other values are sensitivity checks.")
+const float expireAt=0.38
+const int patience=3
+color soft = input.color(#5f5461,"Lower strength glow")
+color strong = input.color(#c79caa,"Higher strength glow")
+color ink = input.color(#bbb6bc,"Level and entry text")
+const string TZ="America/New_York"
+const int ROWS=48
+if barstate.isfirst and (not timeframe.isminutes or expireAt>=qualify)
+    runtime.error("Use minute candles and set expiry strength below initial strength.")
+unit(float x) => math.max(0.0,math.min(1.0,x))
+fmt(float x) => str.tostring(x,format.mintick)
+stamp(int t) => str.format_time(t,"yyyy-MM-dd HH:mm",TZ)+" ET"
+sq(float x) => x*x
+
+// Daily Yang–Zhang uses the previous completed daily bar. No developing daily values.
+yz(int len) =>
+    float gap=math.log(open/close[1])
+    float oc=math.log(close/open)
+    float rs=math.log(high/close)*math.log(high/open)+math.log(low/close)*math.log(low/open)
+    float k=0.34/(1.34+(len+1.0)/(len-1.0))
+    math.max(0.0,ta.variance(gap,len,false)+k*ta.variance(oc,len,false)+(1-k)*ta.sma(rs,len))
+float dailyYZ=request.security(syminfo.tickerid,"D",yz(20)[1],lookahead=barmerge.lookahead_on)
+float lp=math.log(close)
+float r=ta.change(lp)
+float sigma=ta.stdev(r,n)
+float atr=ta.atr(14)
+float s4=ta.stdev(lp-lp[4],n)
+float hurst=sigma>0 and s4>0?unit(math.log(s4/sigma)/math.log(4)):0.5
+float rho=nz(ta.correlation(r,r[1],n))
+float path=math.sum(math.abs(r),n)
+float er=path>0?math.abs(lp-lp[n])/path:0
+float volMean=ta.sma(sigma,n)
+float vov=volMean>0?ta.stdev(sigma,n)/volMean:0
+float volRatio=volMean>0?sigma/volMean:1
+float mom=ta.ema(r,5)
+float upperPivot=ta.pivothigh(high,3,3)
+float lowerPivot=ta.pivotlow(low,3,3)
+var float recentUpper=na
+var float recentLower=na
+var float plus=0
+var float minus=0
+var float shock=0
+float scaled=sigma[1]>0?r/sigma[1]:0
+var float mass=0
+var float vw=na
+var float m2=0
+var float sessionHi=na
+var float sessionLo=na
+var float prevHi=na
+var float prevLo=na
+var int bars=0
+var int sessionNumber=0
+var bool fullSession=false
+var prices=array.new_float()
+var volumes=array.new_float()
+var float prevPOC=na
+var float prevVAH=na
+var float prevVAL=na
+
+// O(session bars + 48) at calibration / rollover. Each bar's volume is assigned
+// to its typical-price row. Drawings and regime updates never rescan this distribution.
+profile(float lo,float hi) =>
+    float poc=na
+    float vah=na
+    float val=na
+    if prices.size()>0
+        float width=math.max(syminfo.mintick,(hi-lo)/ROWS)
+        bins=array.new_float(ROWS,0.0)
+        for [i,p] in prices
+            int k=math.max(0,math.min(ROWS-1,int(math.floor((p-lo)/width))))
+            bins.set(k,bins.get(k)+volumes.get(i))
+        float total=bins.sum()
+        if total>0
+            int mode=bins.indexof(bins.max())
+            int a=mode
+            int b=mode
+            float taken=bins.get(mode)
+            while taken<0.7*total and (a>0 or b<ROWS-1)
+                float l=a>0?bins.get(a-1):-1
+                float h=b<ROWS-1?bins.get(b+1):-1
+                if l>=h
+                    a-=1
+                    taken+=l
+                else
+                    b+=1
+                    taken+=h
+            poc:=math.min(hi,lo+(mode+0.5)*width)
+            vah:=math.min(hi,lo+(b+1)*width)
+            val:=lo+a*width
+    [poc,vah,val]
+type State
+    float mr
+    float trend
+    float expand
+    float compress
+    int regime
+    float slope
+    float scale
+    float vw
+    float sd
+    float closePx
+    float upperEx
+    float lowerEx
+regName(int k) => k==0?"Mean reverting":k==1?"Directional":k==2?"Volatility expansion":"Volatility compression"
+var good=array.new_int(8,0)
+var observations=array.new_int(8,0)
+cell(bool upper,int k) => k+(upper?0:4)
+extensionRatio(float p,bool upper,State f) =>
+    float sign=upper?1:-1
+    float norm=sign*(p-f.vw)/math.max(f.sd,0.23*f.scale)
+    norm/(1+0.65*f.trend+0.65*f.expand-0.2*f.compress)
+strength(float p,bool upper,float structure,State f) =>
+    float sign=upper?1:-1
+    float extension=unit(extensionRatio(p,upper,f)/2.4)
+    float exhaustion=upper?f.upperEx:f.lowerEx
+    float follow=f.trend*unit(sign*f.slope)
+    float we=0.28+0.12*f.mr
+    float ws=0.25+0.12*f.compress
+    float wx=0.16+0.16*f.trend
+    float wf=0.17+0.10*f.expand
+    float score=(we*extension+ws*structure+wx*exhaustion+wf*0.5)/(we+ws+wx+wf)
+    unit(score-0.14*follow-0.10*unit(math.abs(p-f.closePx)/f.scale-1))
+type Level
+    int day
+    int birthSession
+    float price
+    float width
+    bool upper
+    float structure
+    float initial
+    float score
+    string basis
+    int born
+    int weak
+    bool dead
+    int entryBar
+    int entryTime
+    float entryPrice
+    int outcomeCell
+    float outcomeStep
+    array<box> glow
+    line spine
+    label caption
+    label mark
+    string entryNote
+var levels=array.new<Level>()
+tooltip(Level z,string status) =>
+    stamp(z.born)+" · "+(z.upper?"resistance":"support")+" "+fmt(z.price)+"\n"+z.basis+"\nInitial / latest strength "+str.tostring(z.initial,"#.00")+" / "+str.tostring(z.score,"#.00")+(na(z.entryTime)?"":"\nEntry close "+fmt(z.entryPrice)+" · "+stamp(z.entryTime))+"\n"+status
+method tint(Level z) =>
+    color hue=color.from_gradient(z.score,0,1,soft,strong)
+    for [i,b] in z.glow
+        box.set_bgcolor(b,color.new(hue,100-(5+26*z.score)*(0.35+0.16*i)))
+    line.set_color(z.spine,color.new(hue,75-60*z.score))
+method stopAt(Level z,string reason,int endTime) =>
+    z.dead:=true
+    for b in z.glow
+        box.set_right(b,endTime)
+        box.set_extend(b,extend.none)
+    line.set_x2(z.spine,endTime)
+    line.set_extend(z.spine,extend.none)
+    label.set_x(z.caption,endTime)
+    label.set_tooltip(z.caption,tooltip(z,"Expired "+stamp(endTime)+" · "+reason))
+method discard(Level z) =>
+    for b in z.glow
+        box.delete(b)
+    line.delete(z.spine)
+    label.delete(z.caption)
+    label.delete(z.mark)
+    z.mark:=na
+
+type Source
+    float p
+    int family
+    string name
+type Pick
+    float p
+    float score
+    float confluence
+    bool upper
+    string basis
+add(array<Source> a,float p,int family,string name) =>
+    if not na(p)
+        a.push(Source.new(math.round_to_mintick(p),family,name))
+calibrate(State f,int key,int when,float hi,float lo,float poc,float vah,float val) =>
+    if not na(f) and f.scale>0 and f.sd>0
+        a=array.new<Source>()
+        add(a,prevHi,0,"Previous session high")
+        add(a,prevLo,0,"Previous session low")
+        add(a,hi,0,"Session high")
+        add(a,lo,0,"Session low")
+        add(a,poc,1,"Session POC")
+        add(a,vah,1,"Session VAH")
+        add(a,val,1,"Session VAL")
+        add(a,prevPOC,1,"Previous POC")
+        add(a,prevVAH,1,"Previous VAH")
+        add(a,prevVAL,1,"Previous VAL")
+        add(a,recentUpper,2,"Confirmed upper rejection")
+        add(a,recentLower,2,"Confirmed lower rejection")
+        for k=1 to 3
+            add(a,f.vw+k*f.sd,3,"VWAP +"+str.tostring(k)+" SD")
+            add(a,f.vw-k*f.sd,3,"VWAP -"+str.tostring(k)+" SD")
+        float merge=math.max(syminfo.mintick*2,0.065*f.scale)
+        keys=array.new_float()
+        for s in a
+            keys.push(s.p)
+        orderIdx=keys.sort_indices(order.ascending)
+        picks=array.new<Pick>()
+        scores=array.new_float()
+        int i=0
+        while i<orderIdx.size()
+            float first=a.get(orderIdx.get(i)).p
+            used=array.new_bool(4,false)
+            float total=0
+            int count=0
+            int families=0
+            string desc=""
+            while i<orderIdx.size() and a.get(orderIdx.get(i)).p-first<=merge
+                Source s=a.get(orderIdx.get(i))
+                if not used.get(s.family)
+                    families+=1
+                    used.set(s.family,true)
+                total+=s.p
+                count+=1
+                desc+=(count==1?"":"\n")+s.name+"  "+fmt(s.p)
+                i+=1
+            float p=math.round_to_mintick(total/count)
+            bool upper=p>f.closePx
+            float structural=unit(0.27*families+0.07*math.min(3,count-families))
+            float score=strength(p,upper,structural,f)
+            float distance=math.abs(p-f.closePx)
+            if score>=qualify and extensionRatio(p,upper,f)>=1 and distance>=merge and distance<=2.5*f.scale and (used.get(0) or used.get(1) or used.get(2))
+                picks.push(Pick.new(p,score,structural,upper,desc))
+                scores.push(score)
+        rank=scores.sort_indices(order.descending)
+        int made=0
+        for idx in rank
+            Pick c=picks.get(idx)
+            float width=math.max(syminfo.mintick,0.017*f.scale)
+            boxes=array.new<box>()
+            for j=0 to 3
+                float h=width*(4-j)/4
+                boxes.push(box.new(when,c.p+h,when+1,c.p-h,xloc=xloc.bar_time,extend=extend.right,border_color=na))
+            line ln=line.new(when,c.p,when+1,c.p,xloc=xloc.bar_time,extend=extend.right)
+            label lb=label.new(when,c.upper?c.p+width:c.p-width,(c.upper?"#2 ":"#1 ")+fmt(c.p),xloc=xloc.bar_time,style=c.upper?label.style_label_down:label.style_label_up,color=color.new(color.black,100),textcolor=ink,size=size.tiny)
+            int bucket=cell(c.upper,f.regime)
+            string basis=c.basis+"\nCalibration regime: "+regName(f.regime)+"\nMR / trend / expansion / compression: "+str.tostring(100*f.mr,"#")+"/"+str.tostring(100*f.trend,"#")+"/"+str.tostring(100*f.expand,"#")+"/"+str.tostring(100*f.compress,"#")+"%\nConditional reversals: "+str.tostring(good.get(bucket))+" / "+str.tostring(observations.get(bucket))+" resolved entries"
+            Level z=Level.new(key,sessionNumber,c.p,width,c.upper,c.confluence,c.score,c.score,basis,when,0,false,na,na,na,na,na,boxes,ln,lb,na,"")
+            z.tint()
+            label.set_tooltip(lb,tooltip(z,"Active"))
+            levels.push(z)
+            made+=1
+            if made>=limit
+                break
+    true
+
+var int published=na
+var State frame=na
+var trials=array.new<Level>()
+bool first=barstate.isfirst or time_tradingday!=time_tradingday[1]
+int clockTime=timestamp(TZ,year(time,TZ),month(time,TZ),dayofmonth(time,TZ),15,55)
+bool due=time<clockTime and time_close>=clockTime
+bool entrySignal=false
+if barstate.isconfirmed
+    if first
+        sessionNumber+=1
+        int oldest=time_tradingday-29*86400000
+        while levels.size()>0 and levels.first().day<oldest
+            Level old=levels.shift()
+            old.discard()
+        if not barstate.isfirst and year(time_tradingday,"UTC")!=year(time_tradingday[1],"UTC")
+            trials.clear()
+        if not barstate.isfirst
+            [prevP,prevH,prevL]=profile(sessionLo,sessionHi)
+            prevHi:=fullSession?sessionHi:na
+            prevLo:=fullSession?sessionLo:na
+            prevPOC:=fullSession?prevP:na
+            prevVAH:=fullSession?prevH:na
+            prevVAL:=fullSession?prevL:na
+            fullSession:=true
+        sessionHi:=high
+        sessionLo:=low
+        mass:=0
+        m2:=0
+        vw:=na
+        bars:=0
+        prices.clear()
+        volumes.clear()
+    sessionHi:=math.max(sessionHi,high)
+    sessionLo:=math.min(sessionLo,low)
+    bars+=1
+    if nz(volume)>0
+        prices.push(hlc3)
+        volumes.push(volume)
+        float d=hlc3-nz(vw,hlc3)
+        mass+=volume
+        vw:=nz(vw,hlc3)+volume*d/mass
+        m2+=volume*d*(hlc3-vw)
+    if not na(upperPivot) and close<=upperPivot-0.5*atr
+        recentUpper:=upperPivot
+    if not na(lowerPivot) and close>=lowerPivot+0.5*atr
+        recentLower:=lowerPivot
+
+    // Two-sided standardized-return CUSUM with drift allowance and decaying change flag.
+    plus:=math.max(0,plus+nz(scaled)-0.5)
+    minus:=math.max(0,minus-nz(scaled)-0.5)
+    bool changePoint=math.max(plus,minus)>5
+    shock:=changePoint?1:0.85*shock
+    if changePoint
+        plus:=0
+        minus:=0
+    float slope=bars>5 and atr>0?nz((vw-vw[5])/atr):0
+    float persistent=unit(0.5+(hurst-0.5)*2)
+    float vchange=unit(nz(vov))
+    float trend=math.exp(1.5*persistent+rho+1.8*er+unit(math.abs(slope))+0.5*shock)
+    float mr=math.exp(1.5*(1-persistent)-rho+1.2*(1-er)+0.8*(1-unit(math.abs(slope))))
+    float expansion=math.exp(1.0+1.8*unit(volRatio-0.75)+vchange+shock)
+    float compression=math.exp(1.1+2.4*unit(1.15-volRatio)+0.7*(1-vchange)-shock)
+    float totalWeight=trend+mr+expansion+compression
+    float largest=math.max(trend,mr,expansion,compression)
+    int regime=largest==mr?0:largest==trend?1:largest==expansion?2:3
+    float dayScale=close*math.sqrt(dailyYZ)
+    float dispersion=mass>0?math.sqrt(math.max(0,m2/mass)):na
+    float span=math.max(syminfo.mintick,high-low)
+    float decel=sigma>0?nz((mom[1]-mom)/sigma):0
+    float upperEx=unit((high-math.max(open,close))/span+0.5+decel)
+    float lowerEx=unit((math.min(open,close)-low)/span+0.5-decel)
+    frame:=State.new(mr/totalWeight,trend/totalWeight,expansion/totalWeight,compression/totalWeight,regime,slope,dayScale,vw,dispersion,close,upperEx,lowerEx)
+
+    // Resolve independent entry trials on subsequent candles only. A two-sided
+    // hit is counted as a failure, as is a timeout after 12 bars.
+    if trials.size()>0
+        for k=trials.size()-1 to 0
+            Level t=trials.get(k)
+            bool win=t.upper?low<=t.entryPrice-t.outcomeStep:high>=t.entryPrice+t.outcomeStep
+            bool loss=t.upper?high>=t.entryPrice+t.outcomeStep:low<=t.entryPrice-t.outcomeStep
+            if win or loss or bar_index-t.entryBar>=12
+                string result=win and loss?"Both barriers touched; counted as failure":win?"Target first":loss?"Adverse barrier first":"12-bar timeout"
+                if not na(t.mark)
+                    label.set_tooltip(t.mark,t.entryNote+"\n"+result+" · "+stamp(time_close))
+                int b=t.outcomeCell
+                observations.set(b,observations.get(b)+1)
+                if win and not loss
+                    good.set(b,good.get(b)+1)
+                trials.remove(k)
+    for z in levels
+        if not z.dead and sessionNumber-z.birthSession>5
+            z.stopAt("Five-session eligibility ended",time)
+        if not z.dead and time>=z.born
+            float candidate=strength(z.price,z.upper,z.structure,frame)
+            if not na(candidate)
+                bool recolor=math.round(z.score*100)!=math.round(candidate*100)
+                z.score:=candidate
+                if recolor
+                    z.tint()
+                    label.set_tooltip(z.caption,tooltip(z,"Active · "+regName(regime)))
+                z.weak:=candidate<expireAt?z.weak+1:0
+            float side=z.upper?1:-1
+            bool broken=side*(close-z.price)>math.max(2*z.width,0.09*nz(dayScale,0))
+            if broken or z.weak>=patience
+                z.stopAt(broken?"Close beyond invalidation buffer":"Sustained loss of strength",time_close)
+            else
+                bool approach=side*(close[1]-z.price)<=0
+                bool touched=low<=z.price and high>=z.price
+                bool rejected=side*(close-z.price)<0
+                if na(z.entryBar) and approach and touched and rejected and z.score>=qualify and extensionRatio(z.price,z.upper,frame)>=1
+                    z.entryBar:=bar_index
+                    z.entryTime:=time_close
+                    z.entryPrice:=close
+                    z.outcomeCell:=cell(z.upper,regime)
+                    z.outcomeStep:=math.max(2*syminfo.mintick,0.12*dayScale)
+                    trials.push(z)
+                    z.entryNote:=tooltip(z,"Entry confirmed at candle close")
+                    z.mark:=label.new(bar_index,low,"×",yloc=yloc.belowbar,style=label.style_none,size=size.tiny,textcolor=ink,tooltip=z.entryNote)
+                    line.set_xy1(z.spine,time,z.price)
+                    line.set_xy2(z.spine,time_close,z.price)
+                    label.set_tooltip(z.caption,tooltip(z,"Entry confirmed"))
+                    entrySignal:=true
+    if fullSession and due and (na(published) or published!=time_tradingday)
+        [p,h,l]=profile(sessionLo,sessionHi)
+        calibrate(frame,time_tradingday,time_close,sessionHi,sessionLo,p,h,l)
+        published:=time_tradingday
+alertcondition(entrySignal,"Confirmed reversal entry","Confirmed reversal touch on {{ticker}} at {{close}}.")
